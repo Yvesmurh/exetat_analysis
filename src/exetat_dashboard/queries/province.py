@@ -158,29 +158,52 @@ def get_success_rate_distribution(year: int, option: str | None = None):
 def get_student_percentage_distribution(year: int, option: str | None = None):
     """Count valid students in each percentage band for a given year."""
     option_clause, option_params = _build_option_clause(option)
-    query = f"""
-        SELECT
+    # Counts results whose student name does NOT start with a digit
+    # (placeholder/garbage names). Previously every one of the ~700k qualifying
+    # results of a national year was joined to the 6M-row students table just
+    # to evaluate that REGEXP. Equivalent and cheaper:
+    #     count(all qualifying results) - count(results of digit-named students)
+    # The subtracted set is found through the students.student_name index: any
+    # name starting with an ASCII digit sorts in ['0', 'A') in every MySQL
+    # collation, so that range is a superset and REGEXP keeps the exact rule.
+    # Every exam_results row has a student (NOT NULL FK), so the old inner
+    # join removed no other rows. The options join (one row per option id)
+    # cannot change counts, so it is added only when filtering by option.
+    option_join = " LEFT JOIN options o ON o.id = e.option_id" if option_clause else ""
+    bucket = """
             CASE
                 WHEN r.percentage >= 90 THEN '90%+'
                 WHEN r.percentage >= 80 THEN '80-89%'
                 WHEN r.percentage >= 70 THEN '70-79%'
                 WHEN r.percentage >= 60 THEN '60-69%'
                 WHEN r.percentage >= 50 THEN '50-59%'
-            END AS bucket_label,
-            COUNT(*) AS student_count
-        FROM exam_results r
-        JOIN students st ON st.id = r.student_id
-        JOIN exetat_entry e ON e.id = r.school_session_id
-        LEFT JOIN options o ON o.id = e.option_id
-        WHERE e.years = %s
-          AND st.student_name NOT REGEXP '^[0-9]'{option_clause}
-          AND r.percentage >= 50
+            END"""
+    query = f"""
+        SELECT bucket_label, SUM(item_count) AS student_count
+        FROM (
+            SELECT {bucket} AS bucket_label, COUNT(*) AS item_count
+            FROM exam_results r
+            JOIN exetat_entry e ON e.id = r.school_session_id{option_join}
+            WHERE e.years = %s{option_clause}
+              AND r.percentage >= 50
+            GROUP BY bucket_label
+            UNION ALL
+            SELECT {bucket} AS bucket_label, -COUNT(*) AS item_count
+            FROM students st
+            JOIN exam_results r ON r.student_id = st.id
+            JOIN exetat_entry e ON e.id = r.school_session_id{option_join}
+            WHERE st.student_name >= '0' AND st.student_name < 'A'
+              AND st.student_name REGEXP '^[0-9]'
+              AND e.years = %s{option_clause}
+              AND r.percentage >= 50
+            GROUP BY bucket_label
+        ) AS bucket_counts
         GROUP BY bucket_label
     """
 
     df = _read_sql(
         query,
-        (year, *option_params),
+        (year, *option_params, year, *option_params),
         default=pd.DataFrame(columns=["bucket_label", "student_count"]),
     )
 

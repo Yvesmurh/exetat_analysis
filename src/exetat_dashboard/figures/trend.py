@@ -28,10 +28,40 @@ def _hex_to_rgba(hex_color: str, alpha: float) -> str:
     return f"rgba({r},{g},{b},{alpha})"
 
 
+TREND_CARD_TYPE = "province-trend-card"
+TREND_GRAPH_TYPE = "province-trend-graph"
+CARD_CLASS = "province-trend-card"
+SELECTED_CARD_CLASS = "province-trend-card province-trend-card--selected"
+# The grid keeps alphabetical DOM order; CSS `order` pins the selected card
+# first, so changing the selection never rebuilds or re-sends the 27 charts.
+SELECTED_CARD_STYLE, CARD_STYLE = {"order": -1}, {}
+
+
+def trend_line_color(highlighted: bool) -> str:
+    return COLORS["primary_dark"] if highlighted else COLORS["primary"]
+
+
+def trend_card_selection(highlighted: bool) -> tuple[str, dict]:
+    """(className, style) of a trend card for a given selection state."""
+    return (SELECTED_CARD_CLASS, SELECTED_CARD_STYLE) if highlighted else (CARD_CLASS, CARD_STYLE)
+
+
+def trend_figure_color_patch(highlighted: bool):
+    """dash.Patch recoloring an existing card figure (no data re-sent)."""
+    from dash import Patch
+
+    color = trend_line_color(highlighted)
+    patch = Patch()
+    patch["data"][0]["line"]["color"] = color
+    patch["data"][0]["marker"]["color"] = color
+    patch["data"][0]["fillcolor"] = _hex_to_rgba(color, 0.10)
+    return patch
+
+
 def _province_card_figure(prov_df, highlighted: bool) -> go.Figure:
     """Single-series line+area chart for one province, sized for the
     bigger per-card layout (see .province-trend-graph, height: 320px)."""
-    color = COLORS["primary_dark"] if highlighted else COLORS["primary"]
+    color = trend_line_color(highlighted)
 
     fig = go.Figure()
     fig.add_trace(
@@ -79,15 +109,15 @@ def build_trend_cards(df, highlight_province: str | None = None) -> html.Div:
     with columns province, year, success_rate (0-1).
 
     Renders one card per province into `.province-trend-grid`. The
-    highlighted province (if any) is sorted to the front and rendered
-    with the `--selected` card style; every card gets its own bigger
-    figure rather than all provinces sharing a single combined chart."""
+    highlighted province (if any) is shown first (CSS `order`) with the
+    `--selected` card style; every card gets its own bigger figure rather
+    than all provinces sharing a single combined chart. Cards and graphs
+    carry pattern-matching ids ({"type": TREND_CARD_TYPE / TREND_GRAPH_TYPE,
+    "province": name}) so the highlight can later be moved in place."""
     if df is None or df.empty:
         return html.Div("Aucune donnée d'évolution disponible pour cette sélection.", className="empty-state")
 
     provinces = sorted(df["province"].unique())
-    if highlight_province in provinces:
-        provinces = [highlight_province] + [p for p in provinces if p != highlight_province]
 
     cards = []
     for province in provinces:
@@ -111,6 +141,7 @@ def build_trend_cards(df, highlight_province: str | None = None) -> html.Div:
         else:
             delta_class, delta_text = "delta-neutral", "Données insuffisantes pour établir une tendance"
 
+        card_class, card_style = trend_card_selection(is_highlighted)
         card = html.Div(
             [
                 html.Div(
@@ -125,16 +156,19 @@ def build_trend_cards(df, highlight_province: str | None = None) -> html.Div:
                 ),
                 html.P(delta_text, className=f"province-trend-delta {delta_class}"),
                 dcc.Graph(
+                    id={"type": TREND_GRAPH_TYPE, "province": province},
                     figure=_province_card_figure(prov_df, is_highlighted),
                     config={"displayModeBar": False},
                     className="province-trend-graph",
                 ),
             ],
-            className="province-trend-card" + (" province-trend-card--selected" if is_highlighted else ""),
+            id={"type": TREND_CARD_TYPE, "province": province},
+            className=card_class,
+            style=card_style,
         )
         cards.append(card)
 
-    return html.Div(cards, className="province-trend-grid")
+    return html.Div(cards, id="province-trend-grid", className="province-trend-grid")
 
 
 def build_trend_table(df) -> html.Div:

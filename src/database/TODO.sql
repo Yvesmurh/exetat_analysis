@@ -311,65 +311,59 @@ database schema.
             CREATE TABLE IF NOT EXISTS pr_after_reform26 (
                 id INT AUTO_INCREMENT PRIMARY KEY,
                 name VARCHAR(255) NOT NULL UNIQUE
-            )
-            
-            CREATE TABLE IF NOT EXISTS educational_province (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                name VARCHAR(255) NOT NULL UNIQUE, 
-                FOREIGN KEY (province_before_id) REFERENCES pr_before_reform11(id),
-                FOREIGN KEY (province_after_id) REFERENCES pr_after_reform26(id)
-            )
+)
 
-            CREATE TABLE IF NOT EXISTS options (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                option_name VARCHAR(255) NOT NULL UNIQUE
-            )
+CREATE TABLE IF NOT EXISTS educational_province (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(255) NOT NULL UNIQUE, 
+    FOREIGN KEY (province_before_id) REFERENCES pr_before_reform11(id),
+    FOREIGN KEY (province_after_id) REFERENCES pr_after_reform26(id)
 
-            CREATE TABLE IF NOT EXISTS schools (
-                id INT AUTO_INCREMENT PRIMARY KEY,
-                school_code VARCHAR(100) NOT NULL,
-                school_name VARCHAR(255) NOT NULL,
-                province_id INT NOT NULL,
-                INDEX school_name (school_name),
-                INDEX idx_province (province_id),
-                FOREIGN KEY (province_id) REFERENCES educational_province(id)
-            )
+CREATE TABLE IF NOT EXISTS options (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    option_name VARCHAR(255) NOT NULL UNIQUE
 
-            CREATE TABLE IF NOT EXISTS exetat_entry (
-                id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                school_id INT NOT NULL,
-                years INT NOT NULL,
-                option_id INT NOT NULL,
-                participants INT NOT NULL DEFAULT 0,
-                reussites INT NOT NULL DEFAULT 0,
-                UNIQUE KEY idx_school_year_option (school_id, years, option_id),
-                INDEX idx_years (years),
-                INDEX idx_years_option (years, option_id),
-                INDEX idx_years_school (years, school_id),
-                INDEX option_id (option_id),
-                FOREIGN KEY (school_id) REFERENCES schools(id),
-                FOREIGN KEY (option_id) REFERENCES options(id)
-            )
+CREATE TABLE IF NOT EXISTS schools (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    school_code VARCHAR(100) NOT NULL,
+    school_name VARCHAR(255) NOT NULL,
+    province_id INT NOT NULL,
+    INDEX school_name (school_name),
+    INDEX idx_province (province_id),
+    FOREIGN KEY (province_id) REFERENCES educational_province(id)
 
-            CREATE TABLE IF NOT EXISTS students (
-                id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                student_code VARCHAR(100) NOT NULL,
-                student_name VARCHAR(255) NOT NULL,
-                sexe VARCHAR(16),
-                INDEX student_name (student_name)
-            )
+CREATE TABLE IF NOT EXISTS exetat_entry (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    school_id INT NOT NULL,
+    years INT NOT NULL,
+    option_id INT NOT NULL,
+    participants INT NOT NULL DEFAULT 0,
+    reussites INT NOT NULL DEFAULT 0,
+    UNIQUE KEY idx_school_year_option (school_id, years, option_id),
+    INDEX idx_years (years),
+    INDEX idx_years_option (years, option_id),
+    INDEX idx_years_school (years, school_id),
+    INDEX option_id (option_id),
+    FOREIGN KEY (school_id) REFERENCES schools(id),
+    FOREIGN KEY (option_id) REFERENCES options(id)
 
-            CREATE TABLE IF NOT EXISTS exam_results (
-                id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                student_id BIGINT NOT NULL,
-                school_session_id BIGINT NOT NULL,
-                percentage DECIMAL(5,2) NOT NULL,
-                UNIQUE KEY idx_student_session (student_id, school_session_id),
-                INDEX idx_percentage_session (percentage, school_session_id),
-                INDEX school_session_id (school_session_id),
-                FOREIGN KEY (student_id) REFERENCES students(id),
-                FOREIGN KEY (school_session_id) REFERENCES exetat_entry(id)
-            )
+CREATE TABLE IF NOT EXISTS students (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    student_code VARCHAR(100) NOT NULL,
+    student_name VARCHAR(255) NOT NULL,
+    sexe VARCHAR(16),
+    INDEX student_name (student_name)
+
+CREATE TABLE IF NOT EXISTS exam_results (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    student_id BIGINT NOT NULL,
+    school_session_id BIGINT NOT NULL,
+    percentage DECIMAL(5,2) NOT NULL,
+    UNIQUE KEY idx_student_session (student_id, school_session_id),
+    INDEX idx_percentage_session (percentage, school_session_id),
+    INDEX school_session_id (school_session_id),
+    FOREIGN KEY (student_id) REFERENCES students(id),
+    FOREIGN KEY (school_session_id) REFERENCES exetat_entry(id)
 
 --very important but will try it after . 
 select * from students where student_name regexp '^[0-9]';
@@ -388,3 +382,64 @@ ORDER BY e.years;
 
 something usefule --  npx --yes prettier --write assets/style.css
 
+
+CREATE TABLE  schools (
+    id INT AUTO_INCREMENT,
+    school_name VARCHAR(255),
+    school_code VARCHAR(100),
+    participants INT,
+    reussites INT,
+    school_option VARCHAR(100),
+    province VARCHAR(100),
+    years INT,
+    PRIMARY KEY schools_unique (id, school_name, school_option, years)
+) 
+CREATE TABLE students (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    school_id INT,
+    student_name VARCHAR(255),
+    school_name VARCHAR(255),
+    school_option VARCHAR(100),
+    student_code VARCHAR(100),
+    sexe VARCHAR(100),
+    years INT,+
+    pourcentage INT,
+    FOREIGN KEY (school_id, school_name, school_option, years) 
+    REFERENCES schools(id, school_name, school_option, years) ON DELETE SET NULL
+)
+
+
+SELECT bucket_label, SUM(item_count) AS student_count
+FROM (
+    SELECT CASE
+               WHEN r.percentage >= 90 THEN '90%+'
+               WHEN r.percentage >= 80 THEN '80-89%'
+               WHEN r.percentage >= 70 THEN '70-79%'
+               WHEN r.percentage >= 60 THEN '60-69%'
+               WHEN r.percentage >= 50 THEN '50-59%'
+           END AS bucket_label,
+           COUNT(*) AS item_count
+    FROM exam_results r
+    JOIN exetat_entry e ON e.id = r.school_session_id
+    WHERE e.years = 2023
+      AND r.percentage >= 50
+    GROUP BY bucket_label
+    UNION ALL
+    SELECT CASE
+               WHEN r.percentage >= 90 THEN '90%+'
+               WHEN r.percentage >= 80 THEN '80-89%'
+               WHEN r.percentage >= 70 THEN '70-79%'
+               WHEN r.percentage >= 60 THEN '60-69%'
+               WHEN r.percentage >= 50 THEN '50-59%'
+           END AS bucket_label,
+           -COUNT(*) AS item_count
+    FROM students st
+    JOIN exam_results r ON r.student_id = st.id
+    JOIN exetat_entry e ON e.id = r.school_session_id
+    WHERE st.student_name >= '0' AND st.student_name < 'A'
+      AND st.student_name REGEXP '^[0-9]'
+      AND e.years = 2023
+      AND r.percentage >= 50
+    GROUP BY bucket_label
+) AS bucket_counts
+GROUP BY bucket_label;

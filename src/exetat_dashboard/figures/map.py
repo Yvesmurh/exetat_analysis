@@ -23,8 +23,11 @@ Usage
 
 from __future__ import annotations
 
+import copy
 import json
+import logging
 import os
+from functools import lru_cache
 from typing import Optional
 
 import pandas as pd
@@ -61,6 +64,19 @@ FEATURE_ID_KEY = "properties.name"
 NORMALIZED_FEATURE_ID_KEY = "properties.province_key"
 _NORMALIZED_PROPERTY = "province_key"
 
+# Geometry sent to the browser. The source file has ~105k vertices (2.7 MB of
+# figure JSON). The DRC spans ~19° of longitude, so on a ~600 px map one pixel
+# is ~0.03°. Simplifying with a 0.005° (~550 m) tolerance — about 1/6 px, still
+# under 1 px at 4x zoom — keeps ~12k vertices (~0.2 MB) with at most a 0.18%
+# change in any province's area. Coordinates are rounded to 4 decimals (~11 m).
+MAP_SIMPLIFY_TOLERANCE = 0.005
+MAP_COORDINATE_DECIMALS = 4
+
+SELECTED_LINE_COLOR, DEFAULT_LINE_COLOR = "#007FFF", "#94A3B8"
+SELECTED_LINE_WIDTH, DEFAULT_LINE_WIDTH = 2.4, 0.8
+
+logger = logging.getLogger(__name__)
+
 
 def load_geojson(path: str = GEOJSON_PATH) -> dict:
     """Load the DRC provinces GeoJSON from disk.
@@ -85,6 +101,112 @@ def load_geojson(path: str = GEOJSON_PATH) -> dict:
         props[_NORMALIZED_PROPERTY] = normalize_province_name(props.get("name"))
 
     return geojson
+
+
+def _round_coordinates(coords, decimals: int):
+    if coords and isinstance(coords[0], (list, tuple)):
+        return [_round_coordinates(c, decimals) for c in coords]
+    return [round(coords[0], decimals), round(coords[1], decimals)]
+
+
+def simplify_geojson(geojson: dict, tolerance: float = MAP_SIMPLIFY_TOLERANCE,
+                     decimals: int = MAP_COORDINATE_DECIMALS) -> dict:
+    """Return a lighter copy of `geojson` for display (input is not modified).
+
+    Each geometry is simplified with shapely (topology-preserving, so no
+    polygon self-intersects or vanishes) and coordinates are rounded. If
+    shapely is unavailable, only the rounding is applied.
+    """
+    result = copy.deepcopy(geojson)
+    try:
+        from shapely.geometry import mapping, shape
+    except ImportError:  # shapely is a declared dependency; degrade gracefully
+        logger.warning("shapely not installed; map geometry will not be simplified")
+        shape = None
+    for feature in result.get("features", []):
+        geometry = feature.get("geometry")
+        if not geometry:
+            continue
+        if shape is not None and tolerance:
+            simplified = mapping(shape(geometry).simplify(tolerance, preserve_topology=True))
+            geometry = {"type": simplified["type"], "coordinates": simplified["coordinates"]}
+        geometry["coordinates"] = _round_coordinates(geometry["coordinates"], decimals)
+        feature["geometry"] = geometry
+    return result
+
+
+@lru_cache(maxsize=1)
+def get_map_geojson() -> dict:
+    """Display GeoJSON, read and simplified once per process.
+
+    Previously every map callback re-read the 2.6 MB file from disk and
+    re-normalized it. Treat the returned dict as read-only.
+    """
+    return simplify_geojson(load_geojson())
+
+
+def selection_line_styles(location_values, selected_location: Optional[str] = None):
+    """Per-location border (colors, widths): the selected province is thicker.
+
+    `location_values` and `selected_location` must already use the same key
+    convention (normalized keys for the default featureidkey).
+    """
+    colors, widths = [], []
+    for loc in location_values:
+        is_selected = bool(selected_location) and loc == selected_location
+        colors.append(SELECTED_LINE_COLOR if is_selected else DEFAULT_LINE_COLOR)
+        widths.append(SELECTED_LINE_WIDTH if is_selected else DEFAULT_LINE_WIDTH)
+    return colors, widths
+
+
+def choropleth_trace_data(
+    df: pd.DataFrame,
+    location_col: str = "province",
+    value_col: str = "value",
+    hover_name_col: Optional[str] = None,
+    hover_cols: Optional[list[str]] = None,
+    selected_location: Optional[str] = None,
+    featureidkey: str = NORMALIZED_FEATURE_ID_KEY,
+) -> dict:
+    """The data-dependent arrays of the choropleth trace, as plain lists.
+
+    Shared by `create_choropleth` (full figure) and callers that update an
+    already-rendered map in place with `dash.Patch`, so the GeoJSON is not
+    re-sent to the browser when only the data or selection changes.
+    """
+    missing = {location_col, value_col} - set(df.columns)
+    if missing:
+        raise ValueError(f"df is missing required column(s): {missing}")
+
+    # Join key actually sent to Plotly. When matching against the geojson's
+    # normalized property (the default), normalize the df's raw province
+    # names the same way, so accent/case/hyphen-vs-space differences between
+    # the DB and the GeoJSON no longer drop provinces from the map. The
+    # original df[location_col] values are untouched and still used for the
+    # hover text.
+    prop_name = featureidkey.split(".", 1)[1]
+    if prop_name == _NORMALIZED_PROPERTY:
+        location_values = [normalize_province_name(v) for v in df[location_col]]
+        selected_location = normalize_province_name(selected_location)
+    else:
+        location_values = list(df[location_col])
+
+    customdata = None
+    if hover_cols:
+        missing_hover = set(hover_cols) - set(df.columns)
+        if missing_hover:
+            raise ValueError(f"hover_cols not found in df: {missing_hover}")
+        customdata = df[hover_cols].to_numpy().tolist()
+
+    line_colors, line_widths = selection_line_styles(location_values, selected_location)
+    return {
+        "locations": location_values,
+        "z": df[value_col].tolist(),
+        "hovertext": list(df[hover_name_col] if hover_name_col else df[location_col]),
+        "customdata": customdata,
+        "line_colors": line_colors,
+        "line_widths": line_widths,
+    }
 
 
 def diagnose_matches(
@@ -181,7 +303,9 @@ def create_choropleth(
         Column in `df` with the numeric value to color by
         (e.g. pass rate, average score, number of schools).
     geojson : dict, optional
-        Pre-loaded geojson dict. If omitted, loaded from `geojson_path`.
+        Pre-loaded geojson dict. If omitted: the cached, simplified display
+        geometry for the default path (see `get_map_geojson`), otherwise the
+        full geometry loaded from `geojson_path`.
     geojson_path : str
         Path to the geojson file (defaults to the file next to this module).
     featureidkey : str
@@ -212,60 +336,29 @@ def create_choropleth(
     go.Figure
     """
     if geojson is None:
-        geojson = load_geojson(geojson_path)
+        geojson = get_map_geojson() if geojson_path == GEOJSON_PATH else load_geojson(geojson_path)
 
-    missing = {location_col, value_col} - set(df.columns)
-    if missing:
-        raise ValueError(f"df is missing required column(s): {missing}")
-
-    hover_text = df[hover_name_col] if hover_name_col else df[location_col]
     hover_labels = hover_labels or {}
+    data = choropleth_trace_data(
+        df, location_col, value_col, hover_name_col, hover_cols, selected_location, featureidkey,
+    )
 
-    # Join key actually sent to Plotly. When matching against the geojson's
-    # normalized property (the default), normalize the df's raw province
-    # names the same way, so accent/case/hyphen-vs-space differences between
-    # the DB and the GeoJSON no longer drop provinces from the map. The
-    # original df[location_col] values are untouched and still used for the
-    # hover text / `selected_location` highlight below.
-    prop_name = featureidkey.split(".", 1)[1]
-    if prop_name == _NORMALIZED_PROPERTY:
-        location_values = df[location_col].map(normalize_province_name)
-        selected_location = normalize_province_name(selected_location)
-    else:
-        location_values = df[location_col]
-
-    # Build the extra hover lines + customdata array, if requested.
+    # Extra hover lines for the customdata columns, if requested.
     extra_lines = ""
-    customdata = None
-    if hover_cols:
-        missing_hover = set(hover_cols) - set(df.columns)
-        if missing_hover:
-            raise ValueError(f"hover_cols not found in df: {missing_hover}")
-        customdata = df[hover_cols].to_numpy()
-        for i, col in enumerate(hover_cols):
-            label = hover_labels.get(col, col)
-            extra_lines += f"{label}: %{{customdata[{i}]}}<br>"
-
-    # Thicker/darker border on the selected province, if any.
-    line_widths = [
-        2.4 if selected_location and loc == selected_location else 0.8
-        for loc in location_values
-    ]
-    line_colors = [
-        "#007FFF" if selected_location and loc == selected_location else "#94A3B8"
-        for loc in location_values
-    ]
+    for i, col in enumerate(hover_cols or []):
+        label = hover_labels.get(col, col)
+        extra_lines += f"{label}: %{{customdata[{i}]}}<br>"
 
     fig = go.Figure(
         go.Choropleth(
             geojson=geojson,
-            locations=location_values,
-            z=df[value_col],
+            locations=data["locations"],
+            z=data["z"],
             featureidkey=featureidkey,
             colorscale=colorscale,
             zmid=zmid,
-            marker_line_color=line_colors,
-            marker_line_width=line_widths,
+            marker_line_color=data["line_colors"],
+            marker_line_width=data["line_widths"],
             colorbar=dict(
                 title=dict(text=colorbar_title or value_col, font=dict(color=COLORS["text"], size=12, family=FONT_FAMILY)),
                 thickness=12,
@@ -276,8 +369,8 @@ def create_choropleth(
                 outlinecolor="#E2E8F0",
                 bgcolor="rgba(255, 255, 255, 0.9)",
             ),
-            hovertext=hover_text,
-            customdata=customdata,
+            hovertext=data["hovertext"],
+            customdata=data["customdata"],
             hovertemplate="<b>%{hovertext}</b><br>"
             + f"{colorbar_title or value_col}: "
             + "%{z:.1f}%<br>"

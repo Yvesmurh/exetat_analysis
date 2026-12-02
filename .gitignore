@@ -6,7 +6,7 @@
 .zprofile
 .gitconfig
 .ripgreprc
-*.zip
+*.zip 
 
 
 # IDE and local tools
@@ -37,4 +37,4 @@ dist/
 .coverage
 htmlcov/
 
-scp /home/yves-s-computer/Documents/sauti-irmwe-prototype.html aigle@192.227.214.150:/custom_pages/my_page.html
+/src/database/TODO.sql

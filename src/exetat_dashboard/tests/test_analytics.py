@@ -164,7 +164,10 @@ def test_routes_ids_and_navigation(app):
     assert len(ids) == len(set(ids))
     for entry in app.callback_map.values():
         for field in entry['inputs'] + entry['state']:
-            assert field['id'] in ids
+            # Pattern-matching ids ({"type": ...}) belong to components that
+            # callbacks create at runtime, so they are absent from static layouts.
+            if not field['id'].startswith('{'):
+                assert field['id'] in ids
     response = call_callback(app, 'nav-provinces', {'app-location.pathname':'/provinces'}, 'app-location.pathname')
     assert response['nav-provinces']['className'] == 'nav-link nav-link--active'
     assert response['nav-overview']['className'] == 'nav-link'

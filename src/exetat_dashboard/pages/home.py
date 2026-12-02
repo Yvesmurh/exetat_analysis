@@ -14,9 +14,11 @@ Layout follows a 3-column dashboard grid (see assets/style.css
     3. Province Performance Trend (full width)
 """
 
+import logging
+
 import dash
 import pandas as pd
-from dash import Input, Output, dcc, html
+from dash import ALL, Input, Output, Patch, State, dcc, html
 
 from exetat_dashboard.config import (
     AVAILABLE_YEARS,
@@ -28,13 +30,25 @@ from exetat_dashboard.config import (
     SUCCESS_RATE_BUCKETS,
 )
 from exetat_dashboard.figures.distribution import build_distribution_figure
-from exetat_dashboard.figures.map import create_choropleth
+from exetat_dashboard.figures.map import (
+    choropleth_trace_data,
+    create_choropleth,
+    get_map_geojson,
+    selection_line_styles,
+)
 from exetat_dashboard.figures.overview_cards import (
     build_overview_cards,
     build_top_students_table,
 )
 from exetat_dashboard.figures.ranking import build_ranking_table
-from exetat_dashboard.figures.trend import build_trend_cards
+from exetat_dashboard.figures.trend import (
+    TREND_CARD_TYPE,
+    TREND_GRAPH_TYPE,
+    build_trend_cards,
+    trend_card_selection,
+    trend_figure_color_patch,
+)
+from exetat_dashboard.utils.province_names import normalize_province_name
 from exetat_dashboard.queries.overview import (
     get_national_overview,
     get_top_students_by_option,
@@ -47,6 +61,8 @@ from exetat_dashboard.queries.trends import get_province_trends
 
 dash.register_page(__name__, path="/", name="Vue d'ensemble")
 
+logger = logging.getLogger(__name__)
+
 ALL_PROVINCES_LABEL = "Toutes les provinces"
 TREND_YEARS = [2018, 2019, 2020, 2021, 2022, 2023]
 
@@ -56,11 +72,75 @@ MAP_HOVER_LABELS = {
     "participants": "Participants",
     "delta_vs_prev_year": "Évolution / an (pts)",
 }
+MAP_COLORBAR_TITLE = "Taux de réussite (%)"
 
 
 def _clean(value: str | None, all_label: str) -> str | None:
     """Normalize a dropdown's 'all' sentinel to None for the query layer."""
     return None if value in (None, "", all_label) else value
+
+
+def _default_year():
+    if DEFAULT_YEAR in AVAILABLE_YEARS:
+        return DEFAULT_YEAR
+    return AVAILABLE_YEARS[-1] if AVAILABLE_YEARS else None
+
+
+def warm_home_cache() -> None:
+    """Pre-run the home page's default-filter queries into the query cache.
+
+    The national default view costs ~25 s of SQL when cold (top students and
+    student distribution scan ~1.3M results). Called once in a background
+    thread at startup so the first visitor gets cached results. Arguments
+    mirror the callbacks exactly, so the cache keys match.
+    """
+    year, option = _default_year(), DEFAULT_OPTION
+    if year is None:
+        return
+    for load in (
+        lambda: get_province_stats(year, option),
+        lambda: get_national_overview(year, option, None),
+        lambda: get_top_students_by_option(year, option, None),
+        lambda: get_student_percentage_distribution(year, option),
+        lambda: get_province_trends(PROVINCES_26, TREND_YEARS, option),
+    ):
+        try:
+            load()
+        except Exception:  # warming is best-effort; callbacks retry normally
+            logger.exception("Home cache warm-up query failed")
+
+
+def _map_frame(records) -> pd.DataFrame:
+    df = pd.DataFrame(records) if records else pd.DataFrame(columns=["province", "success_rate", *MAP_HOVER_COLS])
+    # success_rate arrives as a 0-1 fraction (matches SUCCESS_RATE_BUCKETS);
+    # scale to a percentage just for the map's color/hover display.
+    return df.assign(success_rate_pct=pd.to_numeric(df["success_rate"], errors="coerce") * 100)
+
+
+def _base_map_figure():
+    """Map shell rendered with the page: the (simplified) GeoJSON, colorscale,
+    hover template and every province outline, without data. Callbacks then
+    only patch the data arrays, so the geometry crosses the network once per
+    page view instead of on every filter or province change."""
+    names = [f["properties"].get("name") for f in get_map_geojson().get("features", [])]
+    shell = pd.DataFrame({"province": names, "success_rate_pct": [None] * len(names),
+                          **{col: [None] * len(names) for col in MAP_HOVER_COLS}})
+    return create_choropleth(
+        shell,
+        location_col="province",
+        value_col="success_rate_pct",
+        hover_name_col="province",
+        hover_cols=MAP_HOVER_COLS,
+        hover_labels=MAP_HOVER_LABELS,
+        colorbar_title=MAP_COLORBAR_TITLE,
+        colorscale=MAP_COLORSCALE,
+    )
+
+
+def _map_line_patch(patch: Patch, colors, widths) -> Patch:
+    patch["data"][0]["marker"]["line"]["color"] = colors
+    patch["data"][0]["marker"]["line"]["width"] = widths
+    return patch
 
 
 def _bucket_provinces_from_df(df: pd.DataFrame, rate_col: str = "success_rate") -> pd.DataFrame:
@@ -108,7 +188,7 @@ def _filters_row() -> html.Div:
                     dcc.Dropdown(
                         id="year-dropdown",
                         options=[{"label": str(y), "value": y} for y in AVAILABLE_YEARS],
-                        value=DEFAULT_YEAR if DEFAULT_YEAR in AVAILABLE_YEARS else (AVAILABLE_YEARS[-1] if AVAILABLE_YEARS else None),
+                        value=_default_year(),
                         clearable=False,
                     ),
                 ],
@@ -229,6 +309,7 @@ layout = html.Div(
                             [
                                 dcc.Graph(
                                     id="province-map",
+                                    figure=_base_map_figure(),
                                     config={"displayModeBar": False, "responsive": True},
                                     className="map-graph",
                                     style={"width": "100%", "height": "100%"},
@@ -288,16 +369,16 @@ layout = html.Div(
     Output("province-stats-store", "data"),
     Input("year-dropdown", "value"),
     Input("option-dropdown", "value"),
-    Input("apply-filters-btn", "n_clicks"),
 )
-def _update_province_stats(year, option, _n_clicks):
-    """Single query shared by the ranking and distribution donut — avoids
-    re-running get_province_stats() twice per filter change.
+def _update_province_stats(year, option):
+    """Single query shared by the map and ranking — avoids re-running
+    get_province_stats() per component on a filter change.
     Intentionally NOT filtered by province: these components are
-    inherently province-to-province comparisons. `apply-filters-btn` is
-    included only so the visible "Apply Filters" button re-fires this
-    callback with the filters' current values; the dropdowns already
-    trigger it live, so clicking it is a harmless no-op re-render."""
+    inherently province-to-province comparisons.
+
+    The dropdowns apply live, so `apply-filters-btn` is no longer an Input of
+    any data callback: clicking it re-ran every home query (~28 s of SQL when
+    uncached) only to redraw identical results. The button stays in the UI."""
     if year is None:
         return []
     df = get_province_stats(year, option)
@@ -317,9 +398,8 @@ def _render_active_year(year):
     Input("year-dropdown", "value"),
     Input("province-dropdown", "value"),
     Input("option-dropdown", "value"),
-    Input("apply-filters-btn", "n_clicks"),
 )
-def _render_overview_cards(year, province, option, _n_clicks):
+def _render_overview_cards(year, province, option):
     if year is None:
         return build_overview_cards({})
     overview = get_national_overview(year, option, _clean(province, ALL_PROVINCES_LABEL))
@@ -331,9 +411,8 @@ def _render_overview_cards(year, province, option, _n_clicks):
     Input("year-dropdown", "value"),
     Input("province-dropdown", "value"),
     Input("option-dropdown", "value"),
-    Input("apply-filters-btn", "n_clicks"),
 )
-def _render_top_students(year, province, option, _n_clicks):
+def _render_top_students(year, province, option):
     if year is None:
         return build_top_students_table(pd.DataFrame())
     df = get_top_students_by_option(year, option, _clean(province, ALL_PROVINCES_LABEL))
@@ -343,57 +422,114 @@ def _render_top_students(year, province, option, _n_clicks):
 @dash.callback(
     Output("trend-cards-container", "children"),
     Input("option-dropdown", "value"),
-    Input("province-dropdown", "value"),
-    Input("apply-filters-btn", "n_clicks"),
+    State("province-dropdown", "value"),
 )
-def _render_trend(option, province, _n_clicks):
+def _render_trend(option, province):
+    """Trend data depends only on the option filter. The province selection
+    is read as State for the initial highlight; later selection changes go
+    through _highlight_trend instead of re-querying and rebuilding 27 charts."""
     df = get_province_trends(PROVINCES_26, TREND_YEARS, option)
     highlight = _clean(province, ALL_PROVINCES_LABEL)
     return build_trend_cards(df, highlight_province=highlight)
 
 
 @dash.callback(
+    Output({"type": TREND_CARD_TYPE, "province": ALL}, "className"),
+    Output({"type": TREND_CARD_TYPE, "province": ALL}, "style"),
+    Output({"type": TREND_GRAPH_TYPE, "province": ALL}, "figure"),
+    Input("province-dropdown", "value"),
+    State({"type": TREND_CARD_TYPE, "province": ALL}, "className"),
+    prevent_initial_call=True,
+)
+def _highlight_trend(province, class_names):
+    """Move the trend highlight in place: only the previously and newly
+    selected cards change (class, CSS order, line color via Patch). No SQL
+    query and no figure data are sent."""
+    highlight = _clean(province, ALL_PROVINCES_LABEL)
+    card_ids = [item["id"]["province"] for item in dash.ctx.outputs_list[0]]
+    graph_ids = [item["id"]["province"] for item in dash.ctx.outputs_list[2]]
+    was_selected = {
+        pid: "province-trend-card--selected" in (cls or "")
+        for pid, cls in zip(card_ids, class_names)
+    }
+    changed = {pid for pid in card_ids if was_selected[pid] != (pid == highlight)}
+
+    classes, styles = [], []
+    for pid in card_ids:
+        if pid in changed:
+            cls, style = trend_card_selection(pid == highlight)
+            classes.append(cls)
+            styles.append(style)
+        else:
+            classes.append(dash.no_update)
+            styles.append(dash.no_update)
+    figures = [
+        trend_figure_color_patch(pid == highlight) if pid in changed else dash.no_update
+        for pid in graph_ids
+    ]
+    return classes, styles, figures
+
+
+# The selected card is moved first with CSS `order`; scroll the (scrollable)
+# grid back to the top so it is visible, as the former full rebuild did.
+dash.clientside_callback(
+    """
+    function(_province) {
+        var grid = document.getElementById("province-trend-grid");
+        if (grid) { grid.scrollTop = 0; }
+    }
+    """,
+    Input("province-dropdown", "value"),
+    prevent_initial_call=True,
+)
+
+
+@dash.callback(
     Output("province-map", "figure"),
     Input("province-stats-store", "data"),
-    Input("province-dropdown", "value"),
+    State("province-dropdown", "value"),
 )
 def _render_map(records, province):
-    df = pd.DataFrame(records) if records else pd.DataFrame()
-    selected = _clean(province, ALL_PROVINCES_LABEL)
+    """Patch the data arrays of the map shell; the GeoJSON is not re-sent."""
+    data = choropleth_trace_data(
+        _map_frame(records),
+        location_col="province",
+        value_col="success_rate_pct",
+        hover_name_col="province",
+        hover_cols=MAP_HOVER_COLS,
+        selected_location=_clean(province, ALL_PROVINCES_LABEL),
+    )
+    patch = Patch()
+    patch["data"][0]["locations"] = data["locations"]
+    patch["data"][0]["z"] = data["z"]
+    patch["data"][0]["hovertext"] = data["hovertext"]
+    patch["data"][0]["customdata"] = data["customdata"]
+    return _map_line_patch(patch, data["line_colors"], data["line_widths"])
 
-    if df.empty:
-        fig = create_choropleth(
-            pd.DataFrame({"province": [], "success_rate_pct": []}),
-            location_col="province",
-            value_col="success_rate_pct",
-            colorscale=MAP_COLORSCALE,
-        )
-    else:
-        # success_rate arrives as a 0-1 fraction (matches SUCCESS_RATE_BUCKETS);
-        # scale to a percentage just for the map's color/hover display.
-        df = df.assign(success_rate_pct=df["success_rate"] * 100)
-        fig = create_choropleth(
-            df,
-            location_col="province",
-            value_col="success_rate_pct",
-            hover_name_col="province",
-            hover_cols=MAP_HOVER_COLS,
-            hover_labels=MAP_HOVER_LABELS,
-            colorbar_title="Taux de réussite (%)",
-            colorscale=MAP_COLORSCALE,
-            selected_location=selected,
-        )
 
-    return fig
+@dash.callback(
+    Output("province-map", "figure", allow_duplicate=True),
+    Input("province-dropdown", "value"),
+    State("province-stats-store", "data"),
+    prevent_initial_call=True,
+)
+def _highlight_map_selection(province, records):
+    """A province selection only changes border colors/widths (two small
+    arrays), instead of rebuilding and re-sending the whole map."""
+    if not records:
+        return dash.no_update
+    locations = [normalize_province_name(row.get("province")) for row in records]
+    selected = normalize_province_name(_clean(province, ALL_PROVINCES_LABEL))
+    colors, widths = selection_line_styles(locations, selected)
+    return _map_line_patch(Patch(), colors, widths)
 
 
 @dash.callback(
     Output("distribution-graph", "figure"),
     Input("year-dropdown", "value"),
     Input("option-dropdown", "value"),
-    Input("apply-filters-btn", "n_clicks"),
 )
-def _render_distribution(year, option, _n_clicks):
+def _render_distribution(year, option):
     if year is None:
         return build_distribution_figure(pd.DataFrame(columns=["bucket_label", "province_count"]))
     df = get_student_percentage_distribution(year, option)

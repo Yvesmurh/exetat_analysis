@@ -58,6 +58,15 @@ class Connection:
         return getattr(self.raw, name)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_query_cache():
+    """Each test has its own fixture database but sends the same SQL text;
+    the process-wide query cache must not leak results between tests."""
+    helpers.clear_query_cache()
+    yield
+    helpers.clear_query_cache()
+
+
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     path = tmp_path / 'isolated_tests.db'

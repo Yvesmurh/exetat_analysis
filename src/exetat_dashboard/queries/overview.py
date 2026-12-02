@@ -159,7 +159,13 @@ def get_top_students_by_option(year: int, option: str | None = None, province: s
     """
     option_clause, option_params = _build_option_clause(option)
     province_clause, province_params = _build_province_clause(province)
-    province_join = (
+    # Tables are joined only when a filter needs them. exetat_entry.option_id,
+    # exetat_entry.school_id and exam_results.school_session_id are NOT NULL
+    # foreign keys, so an unfiltered inner join to options/schools never
+    # removed a row; it only cost ~2 s per scanned year.
+    option_join = " JOIN options o ON o.id = ee.option_id" if option_clause else ""
+    scope_join = (
+        " JOIN schools s ON s.id = ee.school_id"
         " JOIN educational_province ep ON ep.id = s.province_id"
         " JOIN pr_after_reform26 p26 ON p26.id = ep.province_after_id"
         if province_clause
@@ -168,53 +174,66 @@ def get_top_students_by_option(year: int, option: str | None = None, province: s
 
     school_clause = " AND ee.school_id = %s" if school_id is not None else ""
     school_params = (school_id,) if school_id is not None else ()
+    scope = f"{option_clause}{province_clause}{school_clause}"
+    scope_params = (*option_params, *province_params, *school_params)
 
+    # Two-step plan, same result as the former single ROW_NUMBER over every
+    # result row (which windowed ~1.3M rows joined to students for a national
+    # year):
+    #   1. *_maxima: MAX(percentage) per option, one GROUP BY per year, with no
+    #      students join and no window.
+    #   2. leaders: only results equal to their option's maximum are joined to
+    #      students and tie-broken by (student_name, st.id, ee.id) — the rows
+    #      the former ORDER BY percentage DESC, student_name, st.id, ee.id put
+    #      first. percentage is DECIMAL(5,2), so equality on the max is exact.
+    # The optimizer hint (a comment to anything but MySQL 8, and ignored if the
+    # index is missing) keeps step 2 on the existing composite index
+    # idx_percentage_session(percentage, school_session_id): one index probe
+    # per session of the option. Unhinted, MySQL drove the join from every
+    # result in any year sharing the max percentage, and took 2 to 4 minutes.
+    maxima = f"""
+            SELECT ee.option_id, MAX(er.percentage) AS top_percentage
+            FROM exam_results er
+            JOIN exetat_entry ee ON ee.id = er.school_session_id{option_join}{scope_join}
+            WHERE ee.years = %s{scope}
+              AND er.percentage BETWEEN 0 AND 100
+            GROUP BY ee.option_id"""
     query = f"""
-        WITH ranked_current AS (
-            SELECT
+        WITH current_maxima AS ({maxima}
+        ),
+        previous_maxima AS ({maxima}
+        ),
+        leaders AS (
+            SELECT /*+ JOIN_ORDER(m, ee, er) INDEX(er idx_percentage_session) */
                 o.id AS option_id,
                 o.option_name,
                 st.student_name,
                 er.percentage,
                 ROW_NUMBER() OVER (
                     PARTITION BY o.id
-                    ORDER BY er.percentage DESC, st.student_name, st.id, ee.id
+                    ORDER BY st.student_name, st.id, ee.id
                 ) AS rn
-            FROM exam_results er
-            JOIN exetat_entry ee ON ee.id = er.school_session_id
+            FROM current_maxima m
+            JOIN exetat_entry ee ON ee.option_id = m.option_id AND ee.years = %s
+            JOIN exam_results er ON er.school_session_id = ee.id AND er.percentage = m.top_percentage
             JOIN options o ON o.id = ee.option_id
-            JOIN students st ON st.id = er.student_id
-            JOIN schools s ON s.id = ee.school_id{province_join}
-            WHERE ee.years = %s{option_clause}{province_clause}{school_clause}
-              AND er.percentage BETWEEN 0 AND 100
-        ),
-        top_previous AS (
-            SELECT
-                o.id AS option_id,
-                MAX(er.percentage) AS top_percentage_previous
-            FROM exam_results er
-            JOIN exetat_entry ee ON ee.id = er.school_session_id
-            JOIN options o ON o.id = ee.option_id
-            JOIN schools s ON s.id = ee.school_id{province_join}
-            WHERE ee.years = %s{option_clause}{province_clause}{school_clause}
-              AND er.percentage BETWEEN 0 AND 100
-            GROUP BY o.id
+            JOIN students st ON st.id = er.student_id{scope_join}
+            WHERE 1 = 1{scope}
         )
         SELECT
             r.option_name,
             r.student_name AS top_student_current,
             r.percentage AS top_percentage_current,
-            p.top_percentage_previous,
-            ROUND(r.percentage - p.top_percentage_previous, 2) AS pts_change
-        FROM ranked_current r
-        LEFT JOIN top_previous p ON p.option_id = r.option_id
+            p.top_percentage AS top_percentage_previous,
+            ROUND(r.percentage - p.top_percentage, 2) AS pts_change
+        FROM leaders r
+        LEFT JOIN previous_maxima p ON p.option_id = r.option_id
         WHERE r.rn = 1
-        ORDER BY r.percentage DESC
+        ORDER BY r.percentage DESC, r.option_name
     """
     df = _read_sql(
         query,
-        (year, *option_params, *province_params, *school_params,
-         year - 1, *option_params, *province_params, *school_params),
+        (year, *scope_params, year - 1, *scope_params, year, *scope_params),
         raise_on_error=raise_on_error,
         default=pd.DataFrame(
             columns=["option_name", "top_student_current", "top_percentage_current", "top_percentage_previous", "pts_change"]
