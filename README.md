@@ -6,13 +6,14 @@
 
 ## Project Overview
 
+![Live demo](https://exetat-analysis.duckdns.org/)
+
 EXETAT-analysis is an end-to-end data intelligence platform designed to improve access to and analysis of results from the Democratic Republic of the Congo's National State Examination **(*Examen d'État*).** The platform extracts tabular examination data from official government PDF reports, transforms and organizes it in a relational MySQL database, and presents the data through an interactive analytics dashboard.
 
 The project's goal is to promote transparency in the DRC's education system by making **EXETAT results** more accessible, structured, and easier to analyze for education stakeholders, researchers, and other interested users.
 
 ![Exetat Analysis Dashboard](src/image/image1.png)
 ![Exetat Analysis Dashboard](src/image/image2.png)
-
 
 > **Project status:** This project is under active development. Some data files and environment-specific configurations are not included in the repository, so additional setup may be required to reproduce the complete pipeline.Table of Contents
 
@@ -41,7 +42,9 @@ The project's goal is to promote transparency in the DRC's education system by m
 - **Trend analysis:** Examines province performance across years and filters results by year and educational option.
 
 ## Project Structure
+
 ![Project workflow visual](src/image/image.png)
+
 ```text
 Exetat/
 ├── database/
@@ -68,7 +71,6 @@ Exetat/
 └── web-scraping/
     └── downloader.py         # Palmarès PDF link discovery and download
 ```
-
 
 ## Technologies
 
